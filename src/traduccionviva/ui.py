@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QSlider,
     QTextBrowser,
     QVBoxLayout,
     QWidget,
@@ -268,7 +269,41 @@ class MainWindow(QMainWindow):
         self.level_bar.setToolTip("Nivel del micrófono")
         top_bar.addWidget(self.level_bar)
 
+        self.voice_indicator = QLabel("○ Silencio")
+        self.voice_indicator.setObjectName("mutedLabel")
+        self.voice_indicator.setFixedWidth(74)
+        top_bar.addWidget(self.voice_indicator)
+
         root.addLayout(top_bar)
+
+        # Barra de sensibilidad del micrófono en vivo
+        sens_bar = QHBoxLayout()
+        sens_bar.setSpacing(8)
+
+        sens_title = QLabel("Sensibilidad:")
+        sens_title.setObjectName("mutedLabel")
+        sens_bar.addWidget(sens_title)
+
+        self.sensitivity_slider = QSlider(Qt.Orientation.Horizontal)
+        self.sensitivity_slider.setRange(1, 10)
+        self.sensitivity_slider.setValue(self._cfg.sensitivity)
+        self.sensitivity_slider.setFixedWidth(160)
+        self.sensitivity_slider.setToolTip(
+            "Sube la sensibilidad si la plática se escucha baja o lejos del micrófono"
+        )
+        self.sensitivity_slider.valueChanged.connect(self._on_sensitivity_changed)
+        sens_bar.addWidget(self.sensitivity_slider)
+
+        self.sensitivity_value = QLabel(f"{self._cfg.sensitivity}/10")
+        self.sensitivity_value.setObjectName("mutedLabel")
+        self.sensitivity_value.setFixedWidth(36)
+        sens_bar.addWidget(self.sensitivity_value)
+
+        sens_hint = QLabel("Si no marca ● Voz verde al hablar, sube la sensibilidad")
+        sens_hint.setObjectName("mutedLabel")
+        sens_bar.addWidget(sens_hint, stretch=1)
+
+        root.addLayout(sens_bar)
 
         # Área principal de traducción en vivo
         self.transcript_view = QTextBrowser()
@@ -400,6 +435,10 @@ class MainWindow(QMainWindow):
         node_name = self.device_combo.itemData(index)
         self._engine.set_input_device(node_name)
 
+    def _on_sensitivity_changed(self, value: int) -> None:
+        self.sensitivity_value.setText(f"{value}/10")
+        self._engine.set_sensitivity(value)
+
     def _toggle_listening(self) -> None:
         if self._engine.is_running or self._engine.is_starting:
             self._engine.pause()
@@ -418,13 +457,25 @@ class MainWindow(QMainWindow):
         self._set_button_active(running)
         if not running:
             self.level_bar.setValue(0)
+            self._set_voice_indicator(False)
 
     def _on_status(self, message: str) -> None:
         self.status_label.setText(message)
 
+    def _set_voice_indicator(self, is_speaking: bool) -> None:
+        if is_speaking:
+            self.voice_indicator.setText("● Voz")
+            self.voice_indicator.setStyleSheet(
+                f"color: {self._palette.success}; font-weight: 700;"
+            )
+        else:
+            self.voice_indicator.setText("○ Silencio")
+            self.voice_indicator.setStyleSheet(f"color: {self._palette.muted};")
+
     def _on_level(self, level: float, is_speaking: bool) -> None:
         pct = max(0, min(100, int(level * 100)))
         self.level_bar.setValue(pct)
+        self._set_voice_indicator(is_speaking)
         chunk_color = self._palette.success if is_speaking else self._palette.accent
         self.level_bar.setStyleSheet(
             f"QProgressBar {{ background-color: {self._palette.surface}; "

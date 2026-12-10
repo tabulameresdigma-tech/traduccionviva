@@ -53,6 +53,9 @@ class _FakeEngine:
     def set_input_device(self, node_name: str | None) -> None:
         self.config.input_device = node_name
 
+    def set_sensitivity(self, sensitivity: int) -> None:
+        self.config.sensitivity = sensitivity
+
     def shutdown(self) -> None:
         self.pause()
         self.shutdown_called = True
@@ -129,6 +132,12 @@ def test_main_window_lifecycle_offscreen() -> None:
     app.processEvents()
     assert "Buenos días a todos." in win.transcript_view.toPlainText()
     assert "Good morning everyone." not in win.transcript_view.toPlainText()
+
+    # Sensibilidad en vivo
+    win.sensitivity_slider.setValue(9)
+    app.processEvents()
+    assert eng.config.sensitivity == 9
+    assert win.sensitivity_value.text() == "9/10"
 
     # Pausar y cerrar libera el motor
     win.toggle_btn.click()

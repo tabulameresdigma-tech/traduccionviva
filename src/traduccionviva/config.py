@@ -24,11 +24,12 @@ class AppConfig:
 
     # Segmentación inteligente de voz (VAD por energía + pausas)
     pre_speech_ms: int = 300
-    min_speech_sec: float = 0.6
-    silence_to_flush_sec: float = 0.65
-    soft_max_chunk_sec: float = 5.0
-    hard_max_chunk_sec: float = 7.0
-    min_rms_threshold: float = 0.012
+    min_speech_sec: float = 0.35
+    silence_to_flush_sec: float = 0.55
+    soft_max_chunk_sec: float = 4.0
+    hard_max_chunk_sec: float = 6.0
+    sensitivity: int = 7  # 1 (menos sensible) a 10 (máxima sensibilidad)
+    min_rms_threshold: float = 0.003
 
     # Dispositivo e interfaz
     input_device: str | None = None

@@ -10,7 +10,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from traduccionviva.audio import AudioChunk, MicrophoneCapture, pcm16_to_float32
+from traduccionviva.audio import (
+    AudioChunk,
+    MicrophoneCapture,
+    normalize_audio_gain,
+    pcm16_to_float32,
+    sensitivity_to_threshold,
+)
 from traduccionviva.config import AppConfig
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
@@ -132,6 +138,7 @@ class LocalSpeechTranslator:
         audio = pcm16_to_float32(chunk.pcm_bytes)
         if audio.size < int(self._cfg.sample_rate * 0.25):
             return ""
+        audio = normalize_audio_gain(audio)
 
         segments, _info = self._whisper.transcribe(
             audio,
@@ -139,7 +146,11 @@ class LocalSpeechTranslator:
             beam_size=1,
             best_of=1,
             vad_filter=True,
-            vad_parameters={"min_silence_duration_ms": 300},
+            vad_parameters={
+                "threshold": 0.30,
+                "min_silence_duration_ms": 350,
+                "speech_pad_ms": 250,
+            },
             condition_on_previous_text=False,
         )
         raw_text = " ".join(seg.text.strip() for seg in segments if seg.text.strip())
@@ -243,6 +254,10 @@ class LiveTranslationEngine:
         self._cfg.input_device = node_name
         if was_running:
             self.start()
+
+    def set_sensitivity(self, sensitivity: int) -> None:
+        self._cfg.sensitivity = max(1, min(10, int(sensitivity)))
+        self._cfg.min_rms_threshold = sensitivity_to_threshold(self._cfg.sensitivity)
 
     def start(self) -> None:
         with self._lock:

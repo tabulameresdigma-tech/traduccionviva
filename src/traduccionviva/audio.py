@@ -56,6 +56,29 @@ def compute_rms(pcm_bytes: bytes) -> float:
     return float(math.sqrt(float(np.mean(arr * arr))))
 
 
+def sensitivity_to_threshold(sensitivity: int) -> float:
+    """Convierte sensibilidad de UI (1..10) a umbral mínimo RMS."""
+    clamped = max(1, min(10, int(sensitivity)))
+    # Escala exponencial suave: 1 -> 0.022 (ruidoso), 7 -> 0.003, 10 -> 0.0012 (máxima).
+    return round(0.022 * ((0.0012 / 0.022) ** ((clamped - 1) / 9.0)), 5)
+
+
+def normalize_audio_gain(
+    audio: np.ndarray,
+    target_peak: float = 0.7,
+    max_gain: float = 15.0,
+    min_peak: float = 0.002,
+) -> np.ndarray:
+    """Amplifica audio débil de micrófono a un rango óptimo para Whisper sin saturar."""
+    if audio.size == 0:
+        return audio
+    peak = float(np.max(np.abs(audio)))
+    if peak < min_peak or peak >= target_peak:
+        return audio
+    gain = min(max_gain, target_peak / peak)
+    return np.clip(audio * gain, -1.0, 1.0).astype(np.float32, copy=False)
+
+
 def list_input_devices() -> list[AudioDevice]:
     """Lista los micrófonos disponibles en PipeWire usando pw-dump."""
     if not shutil.which("pw-dump"):
@@ -126,7 +149,11 @@ class SpeechSegmenter:
 
     @property
     def threshold(self) -> float:
-        return max(self._cfg.min_rms_threshold, self._noise_floor * 2.4)
+        return max(self._cfg.min_rms_threshold, self._noise_floor * 2.6)
+
+    @property
+    def keep_threshold(self) -> float:
+        return self.threshold * 0.65
 
     def reset(self) -> None:
         self._pre_buffer.clear()
@@ -140,11 +167,12 @@ class SpeechSegmenter:
     def push_frame(self, pcm_bytes: bytes) -> list[AudioChunk]:
         """Procesa un frame PCM16 y devuelve 0 o más bloques listos para transcribir."""
         rms = compute_rms(pcm_bytes)
-        # Escala visual logarítmica suave en [0.0, 1.0] para el medidor de la UI.
-        self._last_level = min(1.0, math.sqrt(min(1.0, rms * 8.0)))
+        # Escala visual logarítmica suave en [0.0, 1.0] calibrada para niveles reales de micrófono.
+        self._last_level = min(1.0, math.sqrt(min(1.0, rms * 18.0)))
 
-        thresh = self.threshold
-        is_voiced = rms >= thresh
+        start_thresh = self.threshold
+        active_thresh = self.keep_threshold if self._in_speech else start_thresh
+        is_voiced = rms >= active_thresh
         emitted: list[AudioChunk] = []
 
         if not self._in_speech:
@@ -158,8 +186,8 @@ class SpeechSegmenter:
                 self._trailing_silence_frames = 0
             else:
                 self._pre_buffer.append(pcm_bytes)
-                # Adapta lentamente el piso de ruido ambiente, acotado para evitar saturarlo.
-                capped_rms = min(rms, self._cfg.min_rms_threshold * 2.0)
+                # Adapta el piso de ruido solo por debajo del umbral para no "tragarse" voz baja.
+                capped_rms = min(rms, self._cfg.min_rms_threshold * 0.75)
                 self._noise_floor = 0.92 * self._noise_floor + 0.08 * capped_rms
             return emitted
 

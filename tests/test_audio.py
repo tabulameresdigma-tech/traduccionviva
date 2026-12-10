@@ -1,7 +1,13 @@
 import math
 import struct
 
-from traduccionviva.audio import SpeechSegmenter, compute_rms, pcm16_to_float32
+from traduccionviva.audio import (
+    SpeechSegmenter,
+    compute_rms,
+    normalize_audio_gain,
+    pcm16_to_float32,
+    sensitivity_to_threshold,
+)
 from traduccionviva.config import AppConfig
 
 
@@ -87,3 +93,32 @@ def test_segmenter_flush_returns_pending_speech() -> None:
     assert tail is not None
     assert tail.duration_sec >= 0.6
     assert seg.flush() is None
+
+
+def test_segmenter_captures_quiet_distant_voice() -> None:
+    cfg = AppConfig()  # Default sensitivity=7 (min_rms_threshold=0.003)
+    seg = SpeechSegmenter(cfg)
+
+    emitted = []
+    # Piso de ruido real (~0.0003) seguido de voz baja (~0.008 RMS, pico ~0.011)
+    for _ in range(5):
+        emitted.extend(seg.push_frame(_make_frame(0.0004)))
+    for _ in range(10):
+        emitted.extend(seg.push_frame(_make_frame(0.011)))
+    for _ in range(7):
+        emitted.extend(seg.push_frame(_make_frame(0.0004)))
+
+    assert len(emitted) == 1
+    assert emitted[0].duration_sec >= 1.0
+
+
+def test_normalize_audio_gain_and_sensitivity_scale() -> None:
+    quiet = pcm16_to_float32(_make_frame(0.04))
+    boosted = normalize_audio_gain(quiet)
+    assert float(boosted.max()) > 0.55
+
+    silence = pcm16_to_float32(_make_frame(0.0005))
+    unchanged = normalize_audio_gain(silence)
+    assert float(unchanged.max()) < 0.001
+
+    assert sensitivity_to_threshold(1) > sensitivity_to_threshold(7) > sensitivity_to_threshold(10)
