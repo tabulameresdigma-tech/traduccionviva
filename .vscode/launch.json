@@ -1,0 +1,13 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Ejecutar TraduccionViva",
+      "type": "debugpy",
+      "request": "launch",
+      "module": "traduccionviva",
+      "console": "integratedTerminal",
+      "justMyCode": true
+    }
+  ]
+}
