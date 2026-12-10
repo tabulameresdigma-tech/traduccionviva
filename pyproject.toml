@@ -12,7 +12,11 @@ license = { text = "MIT" }
 authors = [
   { name = "tabulameresdigma-tech", email = "tabulameresdigma@gmail.com" },
 ]
-dependencies = []
+dependencies = [
+    "faster-whisper>=1.2.1",
+    "numpy>=2.5.5",
+    "pyside6>=6.12.1",
+]
 
 [project.scripts]
 traduccionviva = "traduccionviva.__main__:main"

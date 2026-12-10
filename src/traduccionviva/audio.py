@@ -2,7 +2,27 @@
 
 from __future__ import annotations
 
+import json
+import math
+import shutil
+import subprocess
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
+
+import numpy as np
+
+from traduccionviva.config import AppConfig
+
+
+@dataclass(slots=True)
+class AudioDevice:
+    """Dispositivo de entrada de audio reportado por PipeWire."""
+
+    node_name: str
+    description: str
 
 
 @dataclass(slots=True)
@@ -11,3 +31,362 @@ class AudioChunk:
 
     pcm_bytes: bytes
     sample_rate: int = 16_000
+    created_at: float = 0.0
+
+    @property
+    def duration_sec(self) -> float:
+        return len(self.pcm_bytes) / (self.sample_rate * 2)
+
+
+def pcm16_to_float32(pcm_bytes: bytes) -> np.ndarray:
+    """Convierte audio PCM signed 16-bit little-endian a float32 normalizado [-1, 1]."""
+    if not pcm_bytes:
+        return np.empty(0, dtype=np.float32)
+    samples = np.frombuffer(pcm_bytes, dtype="<i2")
+    return samples.astype(np.float32) / 32768.0
+
+
+def compute_rms(pcm_bytes: bytes) -> float:
+    """Calcula la energía RMS normalizada en [0.0, 1.0]."""
+    if len(pcm_bytes) < 2:
+        return 0.0
+    arr = pcm16_to_float32(pcm_bytes)
+    if arr.size == 0:
+        return 0.0
+    return float(math.sqrt(float(np.mean(arr * arr))))
+
+
+def list_input_devices() -> list[AudioDevice]:
+    """Lista los micrófonos disponibles en PipeWire usando pw-dump."""
+    if not shutil.which("pw-dump"):
+        return []
+    try:
+        res = subprocess.run(
+            ["pw-dump"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode != 0 or not res.stdout:
+            return []
+        nodes = json.loads(res.stdout)
+    except Exception:
+        return []
+
+    devices: list[AudioDevice] = []
+    seen: set[str] = set()
+    for obj in nodes:
+        if obj.get("type") != "PipeWire:Interface:Node":
+            continue
+        props = (obj.get("info") or {}).get("props") or {}
+        if props.get("media.class") != "Audio/Source":
+            continue
+        node_name = str(props.get("node.name") or "").strip()
+        if not node_name or node_name in seen:
+            continue
+        seen.add(node_name)
+        desc = str(
+            props.get("node.description")
+            or props.get("node.nick")
+            or props.get("device.description")
+            or node_name
+        ).strip()
+        devices.append(AudioDevice(node_name=node_name, description=desc))
+
+    devices.sort(key=lambda d: d.description.lower())
+    return devices
+
+
+class SpeechSegmenter:
+    """Agrupa frames de micrófono en frases cortas listas para transcribir en vivo."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self._cfg = config
+        self._frame_sec = config.frame_ms / 1000.0
+        pre_frames = max(1, round(config.pre_speech_ms / config.frame_ms))
+
+        self._pre_buffer: deque[bytes] = deque(maxlen=pre_frames)
+        self._active_frames: list[bytes] = []
+        self._active_rms: list[float] = []
+
+        self._noise_floor: float = config.min_rms_threshold * 0.4
+        self._in_speech: bool = False
+        self._speech_frames: int = 0
+        self._trailing_silence_frames: int = 0
+        self._last_level: float = 0.0
+
+    @property
+    def is_speaking(self) -> bool:
+        return self._in_speech
+
+    @property
+    def last_level(self) -> float:
+        return self._last_level
+
+    @property
+    def threshold(self) -> float:
+        return max(self._cfg.min_rms_threshold, self._noise_floor * 2.4)
+
+    def reset(self) -> None:
+        self._pre_buffer.clear()
+        self._active_frames.clear()
+        self._active_rms.clear()
+        self._in_speech = False
+        self._speech_frames = 0
+        self._trailing_silence_frames = 0
+        self._last_level = 0.0
+
+    def push_frame(self, pcm_bytes: bytes) -> list[AudioChunk]:
+        """Procesa un frame PCM16 y devuelve 0 o más bloques listos para transcribir."""
+        rms = compute_rms(pcm_bytes)
+        # Escala visual logarítmica suave en [0.0, 1.0] para el medidor de la UI.
+        self._last_level = min(1.0, math.sqrt(min(1.0, rms * 8.0)))
+
+        thresh = self.threshold
+        is_voiced = rms >= thresh
+        emitted: list[AudioChunk] = []
+
+        if not self._in_speech:
+            if is_voiced:
+                self._in_speech = True
+                self._active_frames = list(self._pre_buffer)
+                self._active_rms = [self._noise_floor] * len(self._active_frames)
+                self._active_frames.append(pcm_bytes)
+                self._active_rms.append(rms)
+                self._speech_frames = 1
+                self._trailing_silence_frames = 0
+            else:
+                self._pre_buffer.append(pcm_bytes)
+                # Adapta lentamente el piso de ruido ambiente, acotado para evitar saturarlo.
+                capped_rms = min(rms, self._cfg.min_rms_threshold * 2.0)
+                self._noise_floor = 0.92 * self._noise_floor + 0.08 * capped_rms
+            return emitted
+
+        # Ya estamos dentro de un segmento hablado.
+        self._active_frames.append(pcm_bytes)
+        self._active_rms.append(rms)
+
+        if is_voiced:
+            self._speech_frames += 1
+            self._trailing_silence_frames = 0
+        else:
+            self._trailing_silence_frames += 1
+
+        speech_sec = self._speech_frames * self._frame_sec
+        silence_sec = self._trailing_silence_frames * self._frame_sec
+        total_sec = len(self._active_frames) * self._frame_sec
+
+        # Caso A: pausa natural tras hablar suficiente.
+        if silence_sec >= self._cfg.silence_to_flush_sec:
+            if speech_sec >= self._cfg.min_speech_sec:
+                emitted.append(self._emit_all())
+            else:
+                self._clear_active()
+            return emitted
+
+        # Caso B: el ponente habla largo y aparece una micro-pausa tras soft_max_chunk_sec.
+        if total_sec >= self._cfg.soft_max_chunk_sec and not is_voiced:
+            emitted.append(self._emit_all())
+            return emitted
+
+        # Caso C: habla continua sin pausas -> cortar en el punto más silencioso del último segundo.
+        if total_sec >= self._cfg.hard_max_chunk_sec:
+            emitted.append(self._emit_at_quietest_tail())
+            return emitted
+
+        return emitted
+
+    def flush(self) -> AudioChunk | None:
+        """Entrega el audio pendiente si supera la duración mínima (al pausar o detener)."""
+        if not self._in_speech:
+            return None
+        speech_sec = self._speech_frames * self._frame_sec
+        if speech_sec < self._cfg.min_speech_sec:
+            self._clear_active()
+            return None
+        return self._emit_all()
+
+    def _clear_active(self) -> None:
+        self._active_frames.clear()
+        self._active_rms.clear()
+        self._in_speech = False
+        self._speech_frames = 0
+        self._trailing_silence_frames = 0
+
+    def _emit_all(self) -> AudioChunk:
+        chunk = AudioChunk(
+            pcm_bytes=b"".join(self._active_frames),
+            sample_rate=self._cfg.sample_rate,
+            created_at=time.monotonic(),
+        )
+        # Conserva los últimos frames como contexto pre-speech para la siguiente frase.
+        for frame in self._active_frames[-self._pre_buffer.maxlen :]:
+            self._pre_buffer.append(frame)
+        self._clear_active()
+        return chunk
+
+    def _emit_at_quietest_tail(self) -> AudioChunk:
+        tail_window = max(2, round(1.0 / self._frame_sec))
+        n = len(self._active_frames)
+        start_search = max(1, n - tail_window)
+        # Busca el frame con menor RMS dentro del último segundo para evitar cortar a media palabra.
+        split_idx = min(range(start_search, n), key=lambda i: self._active_rms[i]) + 1
+
+        head_frames = self._active_frames[:split_idx]
+        tail_frames = self._active_frames[split_idx:]
+        tail_rms = self._active_rms[split_idx:]
+
+        chunk = AudioChunk(
+            pcm_bytes=b"".join(head_frames),
+            sample_rate=self._cfg.sample_rate,
+            created_at=time.monotonic(),
+        )
+
+        if tail_frames:
+            self._active_frames = tail_frames
+            self._active_rms = tail_rms
+            self._in_speech = True
+            self._speech_frames = len(tail_frames)
+            self._trailing_silence_frames = 0
+        else:
+            self._clear_active()
+        return chunk
+
+
+def _read_exact(stream, size: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < size:
+        piece = stream.read(size - len(buf))
+        if not piece:
+            return b""
+        buf.extend(piece)
+    return bytes(buf)
+
+
+class MicrophoneCapture:
+    """Captura continua de micrófono usando PipeWire (pw-record) en segundo plano."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        on_chunk: Callable[[AudioChunk], None],
+        on_level: Callable[[float, bool], None] | None = None,
+        on_error: Callable[[str], None] | None = None,
+    ) -> None:
+        self._cfg = config
+        self._on_chunk = on_chunk
+        self._on_level = on_level
+        self._on_error = on_error
+
+        self._stop_event = threading.Event()
+        self._proc: subprocess.Popen[bytes] | None = None
+        self._thread: threading.Thread | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def is_running(self) -> bool:
+        return self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> None:
+        with self._lock:
+            if self.is_running:
+                return
+            if not shutil.which("pw-record"):
+                msg = "No se encontró 'pw-record' (PipeWire). Verifica tu instalación de audio."
+                if self._on_error:
+                    self._on_error(msg)
+                return
+
+            self._stop_event.clear()
+            cmd = [
+                "pw-record",
+                "--raw",
+                "--format",
+                "s16",
+                "--rate",
+                str(self._cfg.sample_rate),
+                "--channels",
+                str(self._cfg.channels),
+            ]
+            if self._cfg.input_device:
+                cmd.extend(["--target", self._cfg.input_device])
+            cmd.append("-")
+
+            try:
+                self._proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    bufsize=0,
+                )
+            except OSError as exc:
+                if self._on_error:
+                    self._on_error(f"No se pudo abrir el micrófono: {exc}")
+                return
+
+            self._thread = threading.Thread(
+                target=self._run_loop,
+                name="traduccionviva-mic",
+                daemon=True,
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            thread = self._thread
+            self._thread = None
+
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=1.5)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def _run_loop(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+
+        segmenter = SpeechSegmenter(self._cfg)
+        frame_bytes = self._cfg.frame_bytes
+
+        try:
+            while not self._stop_event.is_set():
+                frame = _read_exact(proc.stdout, frame_bytes)
+                if not frame:
+                    if not self._stop_event.is_set():
+                        err = ""
+                        if proc.stderr is not None:
+                            try:
+                                err = proc.stderr.read().decode("utf-8", errors="ignore").strip()
+                            except Exception:
+                                err = ""
+                        if self._on_error:
+                            self._on_error(
+                                err or "Se interrumpió la captura del micrófono (pw-record)."
+                            )
+                    break
+
+                chunks = segmenter.push_frame(frame)
+                if self._on_level:
+                    self._on_level(segmenter.last_level, segmenter.is_speaking)
+                for chunk in chunks:
+                    self._on_chunk(chunk)
+
+            # Si el usuario pausó a mitad de una frase, procesa lo último hablado.
+            tail = segmenter.flush()
+            if tail is not None:
+                self._on_chunk(tail)
+        finally:
+            if self._on_level:
+                self._on_level(0.0, False)
