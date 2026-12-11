@@ -1,0 +1,60 @@
+name: Build Windows EXE
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12 and sync dependencies
+        run: uv sync --frozen
+
+      - name: Run unit tests on Windows
+        env:
+          QT_QPA_PLATFORM: offscreen
+        run: uv run pytest -v
+
+      - name: Build single-file TraduccionViva.exe
+        run: uv run --with pyinstaller pyinstaller --noconfirm --clean traduccionviva.spec
+
+      - name: Verify built executable
+        shell: pwsh
+        run: |
+          $exe = Get-Item "dist/TraduccionViva.exe"
+          Write-Host "Built $($exe.FullName) ($([math]::Round($exe.Length / 1MB, 1)) MB)"
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TraduccionViva-Windows-exe
+          path: dist/TraduccionViva.exe
+          retention-days: 30
+
+      - name: Publish GitHub Release with TraduccionViva.exe
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          body: |
+            ## Descarga rápida para Windows (1 solo archivo `.exe`)
+
+            1. Descarga **`TraduccionViva.exe`** en la sección **Assets** de abajo.
+            2. Haz doble clic para abrirla *(la primera vez Windows SmartScreen puede mostrar un aviso por no tener certificado comercial: haz clic en **Más información → Ejecutar de todas formas**)*.
+            3. Presiona **▶ Iniciar**. La primera vez descargará automáticamente los modelos locales de voz y traducción (~850 MB) a tu carpeta de usuario; después funciona **100% local, gratis y sin internet**.
+          files: dist/TraduccionViva.exe

@@ -3,6 +3,7 @@ import struct
 
 from traduccionviva.audio import (
     SpeechSegmenter,
+    _parse_sounddevice_id,
     compute_rms,
     normalize_audio_gain,
     pcm16_to_float32,
@@ -122,3 +123,7 @@ def test_normalize_audio_gain_and_sensitivity_scale() -> None:
     assert float(unchanged.max()) < 0.001
 
     assert sensitivity_to_threshold(1) > sensitivity_to_threshold(7) > sensitivity_to_threshold(10)
+    assert _parse_sounddevice_id(None) is None
+    assert _parse_sounddevice_id("sd:3") == 3
+    assert _parse_sounddevice_id("7") == 7
+    assert _parse_sounddevice_id("alsa_input.foo") is None

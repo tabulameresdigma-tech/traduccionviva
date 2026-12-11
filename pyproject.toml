@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "traduccionviva"
-version = "0.1.0"
+version = "0.2.0"
 description = "Traductor local en vivo de pláticas en inglés a texto en español desde el micrófono."
 readme = "README.md"
 requires-python = ">=3.12,<3.14"
@@ -15,7 +15,8 @@ authors = [
 dependencies = [
     "faster-whisper>=1.2.1",
     "numpy>=2.5.5",
-    "pyside6>=6.12.1",
+    "pyside6-essentials>=6.12.1",
+    "sounddevice>=0.5.6",
 ]
 
 [project.scripts]

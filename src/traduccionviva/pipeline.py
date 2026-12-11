@@ -106,7 +106,10 @@ class LocalSpeechTranslator:
                 return
 
             if on_status:
-                on_status(f"Cargando modelo de voz local ({self._cfg.whisper_model})...")
+                on_status(
+                    f"Cargando modelo de voz local ({self._cfg.whisper_model}; "
+                    "la primera vez descarga ~250 MB)..."
+                )
             from faster_whisper import WhisperModel
 
             self._whisper = WhisperModel(
@@ -117,7 +120,9 @@ class LocalSpeechTranslator:
             )
 
             if on_status:
-                on_status("Cargando traductor local (inglés → español)...")
+                on_status(
+                    "Cargando traductor local EN → ES (la primera vez descarga ~600 MB)..."
+                )
             import ctranslate2
             from huggingface_hub import snapshot_download
             from tokenizers import Tokenizer

@@ -362,7 +362,7 @@ class MainWindow(QMainWindow):
             QMainWindow, QWidget {{
                 background-color: {p.background};
                 color: {p.foreground};
-                font-family: "Inter", "Noto Sans", sans-serif;
+                font-family: "Segoe UI", "Inter", "Noto Sans", sans-serif;
                 font-size: 13px;
             }}
             QTextBrowser {{

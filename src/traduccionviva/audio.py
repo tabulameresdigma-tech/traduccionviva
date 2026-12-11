@@ -6,6 +6,7 @@ import json
 import math
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from collections import deque
@@ -79,7 +80,12 @@ def normalize_audio_gain(
     return np.clip(audio * gain, -1.0, 1.0).astype(np.float32, copy=False)
 
 
-def list_input_devices() -> list[AudioDevice]:
+def _use_pipewire() -> bool:
+    """Usa PipeWire nativo en Linux cuando está disponible; en Windows/macOS usa sounddevice."""
+    return sys.platform.startswith("linux") and bool(shutil.which("pw-record"))
+
+
+def _list_pipewire_devices() -> list[AudioDevice]:
     """Lista los micrófonos disponibles en PipeWire usando pw-dump."""
     if not shutil.which("pw-dump"):
         return []
@@ -119,6 +125,42 @@ def list_input_devices() -> list[AudioDevice]:
 
     devices.sort(key=lambda d: d.description.lower())
     return devices
+
+
+def _list_sounddevice_devices() -> list[AudioDevice]:
+    """Lista micrófonos multiplataforma (Windows/macOS/Linux) vía PortAudio/sounddevice."""
+    try:
+        import sounddevice as sd
+
+        all_devs = sd.query_devices()
+        default_hostapi = sd.default.hostapi
+    except Exception:
+        return []
+
+    devices: list[AudioDevice] = []
+    seen_names: set[str] = set()
+    for idx, info in enumerate(all_devs):
+        if int(info.get("max_input_channels") or 0) <= 0:
+            continue
+        # En Windows evita duplicados entre MME / DirectSound / WASAPI / WDM-KS.
+        if default_hostapi is not None and info.get("hostapi") != default_hostapi:
+            continue
+        name = str(info.get("name") or f"Micrófono {idx}").strip()
+        if name in seen_names:
+            continue
+        seen_names.add(name)
+        devices.append(AudioDevice(node_name=f"sd:{idx}", description=name))
+
+    return devices
+
+
+def list_input_devices() -> list[AudioDevice]:
+    """Lista los micrófonos disponibles según el sistema operativo."""
+    if _use_pipewire():
+        pw_devs = _list_pipewire_devices()
+        if pw_devs:
+            return pw_devs
+    return _list_sounddevice_devices()
 
 
 class SpeechSegmenter:
@@ -292,8 +334,17 @@ def _read_exact(stream, size: int) -> bytes:
     return bytes(buf)
 
 
+def _parse_sounddevice_id(input_device: str | None) -> int | None:
+    if not input_device:
+        return None
+    if input_device.startswith("sd:"):
+        raw = input_device[3:]
+        return int(raw) if raw.isdigit() else None
+    return int(input_device) if input_device.isdigit() else None
+
+
 class MicrophoneCapture:
-    """Captura continua de micrófono usando PipeWire (pw-record) en segundo plano."""
+    """Captura continua de micrófono (PipeWire en Linux, PortAudio/sounddevice en Windows/macOS)."""
 
     def __init__(
         self,
@@ -320,45 +371,54 @@ class MicrophoneCapture:
         with self._lock:
             if self.is_running:
                 return
-            if not shutil.which("pw-record"):
-                msg = "No se encontró 'pw-record' (PipeWire). Verifica tu instalación de audio."
-                if self._on_error:
-                    self._on_error(msg)
-                return
-
             self._stop_event.clear()
-            cmd = [
-                "pw-record",
-                "--raw",
-                "--format",
-                "s16",
-                "--rate",
-                str(self._cfg.sample_rate),
-                "--channels",
-                str(self._cfg.channels),
-            ]
-            if self._cfg.input_device:
-                cmd.extend(["--target", self._cfg.input_device])
-            cmd.append("-")
 
-            try:
-                self._proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    bufsize=0,
-                )
-            except OSError as exc:
-                if self._on_error:
-                    self._on_error(f"No se pudo abrir el micrófono: {exc}")
-                return
-
-            self._thread = threading.Thread(
-                target=self._run_loop,
-                name="traduccionviva-mic",
-                daemon=True,
+            use_pw = _use_pipewire() and not (
+                self._cfg.input_device and self._cfg.input_device.startswith("sd:")
             )
-            self._thread.start()
+            if use_pw:
+                self._start_pipewire_locked()
+            else:
+                self._thread = threading.Thread(
+                    target=self._run_sounddevice_loop,
+                    name="traduccionviva-mic-sd",
+                    daemon=True,
+                )
+                self._thread.start()
+
+    def _start_pipewire_locked(self) -> None:
+        cmd = [
+            "pw-record",
+            "--raw",
+            "--format",
+            "s16",
+            "--rate",
+            str(self._cfg.sample_rate),
+            "--channels",
+            str(self._cfg.channels),
+        ]
+        if self._cfg.input_device:
+            cmd.extend(["--target", self._cfg.input_device])
+        cmd.append("-")
+
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+            )
+        except OSError as exc:
+            if self._on_error:
+                self._on_error(f"No se pudo abrir el micrófono: {exc}")
+            return
+
+        self._thread = threading.Thread(
+            target=self._run_pipewire_loop,
+            name="traduccionviva-mic-pw",
+            daemon=True,
+        )
+        self._thread.start()
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -380,7 +440,7 @@ class MicrophoneCapture:
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
 
-    def _run_loop(self) -> None:
+    def _run_pipewire_loop(self) -> None:
         proc = self._proc
         if proc is None or proc.stdout is None:
             return
@@ -415,6 +475,49 @@ class MicrophoneCapture:
             tail = segmenter.flush()
             if tail is not None:
                 self._on_chunk(tail)
+        finally:
+            if self._on_level:
+                self._on_level(0.0, False)
+
+    def _run_sounddevice_loop(self) -> None:
+        try:
+            import sounddevice as sd
+        except Exception as exc:
+            if self._on_error:
+                self._on_error(f"No se pudo inicializar el motor de audio (sounddevice): {exc}")
+            return
+
+        segmenter = SpeechSegmenter(self._cfg)
+        frame_samples = self._cfg.frame_samples
+        device_idx = _parse_sounddevice_id(self._cfg.input_device)
+
+        try:
+            with sd.RawInputStream(
+                samplerate=self._cfg.sample_rate,
+                channels=self._cfg.channels,
+                dtype="int16",
+                blocksize=frame_samples,
+                device=device_idx,
+            ) as stream:
+                while not self._stop_event.is_set():
+                    data, _overflowed = stream.read(frame_samples)
+                    if self._stop_event.is_set():
+                        break
+                    frame = bytes(data)
+                    if not frame:
+                        continue
+                    chunks = segmenter.push_frame(frame)
+                    if self._on_level:
+                        self._on_level(segmenter.last_level, segmenter.is_speaking)
+                    for chunk in chunks:
+                        self._on_chunk(chunk)
+
+            tail = segmenter.flush()
+            if tail is not None:
+                self._on_chunk(tail)
+        except Exception as exc:
+            if not self._stop_event.is_set() and self._on_error:
+                self._on_error(f"No se pudo capturar el micrófono: {exc}")
         finally:
             if self._on_level:
                 self._on_level(0.0, False)
