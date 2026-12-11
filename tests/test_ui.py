@@ -139,6 +139,22 @@ def test_main_window_lifecycle_offscreen() -> None:
     assert eng.config.sensitivity == 9
     assert win.sensitivity_value.text() == "9/10"
 
+    # Al acumularse muchos mensajes, el scroll siempre se mantiene abajo en los más recientes
+    win.show()
+    app.processEvents()
+    for i in range(25):
+        eng.on_segment(
+            TranslatedSegment(
+                original_en=f"English line number {i} from the live talk.",
+                translated_es=f"Línea traducida número {i} de la plática en vivo.",
+                timestamp=f"09:35:{i:02d}",
+            )
+        )
+        app.processEvents()
+    sb = win.transcript_view.verticalScrollBar()
+    assert sb.maximum() > 0
+    assert sb.value() == sb.maximum()
+
     # Pausar y cerrar libera el motor
     win.toggle_btn.click()
     app.processEvents()

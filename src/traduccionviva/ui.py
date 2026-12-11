@@ -9,8 +9,8 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, Signal
-from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QCloseEvent, QKeySequence, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -140,8 +140,9 @@ def render_segments_html(
     blocks: list[str] = []
     orig_size = max(11, font_size - 5)
     meta_size = max(10, font_size - 6)
+    last_idx = len(segments) - 1
 
-    for seg in segments:
+    for idx, seg in enumerate(segments):
         es_safe = html.escape(seg.translated_es)
         en_safe = html.escape(seg.original_en)
         ts_safe = html.escape(seg.timestamp)
@@ -161,8 +162,14 @@ def render_segments_html(
                 f"margin-top:2px;'>{ts_safe}</div>"
             )
 
+        is_latest = idx == last_idx
+        border_left = (
+            f"border-left:3px solid {palette.accent}; padding-left:10px; "
+            if is_latest
+            else ""
+        )
         blocks.append(
-            f"<div style='margin-bottom:14px; padding-bottom:10px; "
+            f"<div style='margin-bottom:14px; padding-bottom:10px; {border_left}"
             f"border-bottom:1px solid {palette.border};'>"
             f"<div style='color:{palette.foreground}; font-size:{font_size}px; "
             f"line-height:1.45;'>{es_safe}</div>"
@@ -196,6 +203,7 @@ class MainWindow(QMainWindow):
         self._cfg = config
         self._palette = palette or load_omarchy_palette()
         self._segments: list[TranslatedSegment] = []
+        self._pin_to_bottom: bool = True
         self._signals = EngineSignals(self)
 
         self._signals.segment_ready.connect(self._on_segment)
@@ -309,6 +317,7 @@ class MainWindow(QMainWindow):
         self.transcript_view = QTextBrowser()
         self.transcript_view.setOpenExternalLinks(False)
         self.transcript_view.setReadOnly(True)
+        self.transcript_view.verticalScrollBar().rangeChanged.connect(self._on_scroll_range_changed)
         root.addWidget(self.transcript_view, stretch=1)
 
         # Barra inferior: Estado + Opciones de vista + Limpiar + Guardar
@@ -488,22 +497,20 @@ class MainWindow(QMainWindow):
         self._set_button_active(False)
 
     def _on_segment(self, segment: TranslatedSegment) -> None:
-        sb = self.transcript_view.verticalScrollBar()
-        was_at_bottom = sb.value() >= sb.maximum() - 24
         self._segments.append(segment)
-        self._render_view(force_scroll=was_at_bottom)
+        self._render_view(force_scroll=True)
 
     def _on_toggle_original(self, checked: bool) -> None:
         self._cfg.show_original_text = checked
-        self._render_view(force_scroll=False)
+        self._render_view(force_scroll=True)
 
     def _adjust_font(self, delta: int) -> None:
         self._cfg.font_size = max(12, min(36, self._cfg.font_size + delta))
-        self._render_view(force_scroll=False)
+        self._render_view(force_scroll=True)
 
     def _clear_transcript(self) -> None:
         self._segments.clear()
-        self._render_view(force_scroll=False)
+        self._render_view(force_scroll=True)
 
     def _save_transcript(self) -> None:
         if not self._segments:
@@ -531,7 +538,18 @@ class MainWindow(QMainWindow):
         except OSError as exc:
             QMessageBox.warning(self, "Error al guardar", f"No se pudo guardar el archivo:\n{exc}")
 
+    def _on_scroll_range_changed(self, _minimum: int, maximum: int) -> None:
+        if self._pin_to_bottom:
+            self.transcript_view.verticalScrollBar().setValue(maximum)
+
+    def _scroll_to_bottom(self) -> None:
+        self.transcript_view.moveCursor(QTextCursor.MoveOperation.End)
+        self.transcript_view.ensureCursorVisible()
+        sb = self.transcript_view.verticalScrollBar()
+        sb.setValue(sb.maximum())
+
     def _render_view(self, force_scroll: bool) -> None:
+        self._pin_to_bottom = force_scroll
         sb = self.transcript_view.verticalScrollBar()
         prev_pos = sb.value()
         html_doc = render_segments_html(
@@ -542,7 +560,8 @@ class MainWindow(QMainWindow):
         )
         self.transcript_view.setHtml(html_doc)
         if force_scroll:
-            sb.setValue(sb.maximum())
+            self._scroll_to_bottom()
+            QTimer.singleShot(0, self._scroll_to_bottom)
         else:
             sb.setValue(min(prev_pos, sb.maximum()))
 
