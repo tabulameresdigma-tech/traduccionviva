@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import queue
 import shutil
 import subprocess
 import sys
@@ -488,29 +489,56 @@ class MicrophoneCapture:
             return
 
         segmenter = SpeechSegmenter(self._cfg)
-        frame_samples = self._cfg.frame_samples
+        frame_bytes = self._cfg.frame_bytes
         device_idx = _parse_sounddevice_id(self._cfg.input_device)
+        raw_queue: queue.Queue[bytes] = queue.Queue(maxsize=64)
+
+        def _audio_callback(indata, _frames, _time_info, _status) -> None:
+            if self._stop_event.is_set():
+                return
+            data = bytes(indata)
+            if not data:
+                return
+            try:
+                raw_queue.put_nowait(data)
+            except queue.Full:
+                try:
+                    raw_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    raw_queue.put_nowait(data)
+                except queue.Full:
+                    pass
+
+        pending = bytearray()
 
         try:
+            # blocksize=0 permite a PortAudio usar el buffer nativo del driver de Windows
+            # (MME/DirectSound/WASAPI), evitando desajustes de tamaño de bloque o repetición
+            # de buffers, y el callback evita que stop() quede bloqueado en stream.read().
             with sd.RawInputStream(
                 samplerate=self._cfg.sample_rate,
                 channels=self._cfg.channels,
                 dtype="int16",
-                blocksize=frame_samples,
+                blocksize=0,
                 device=device_idx,
-            ) as stream:
+                callback=_audio_callback,
+            ):
                 while not self._stop_event.is_set():
-                    data, _overflowed = stream.read(frame_samples)
-                    if self._stop_event.is_set():
-                        break
-                    frame = bytes(data)
-                    if not frame:
+                    try:
+                        piece = raw_queue.get(timeout=0.1)
+                    except queue.Empty:
                         continue
-                    chunks = segmenter.push_frame(frame)
-                    if self._on_level:
-                        self._on_level(segmenter.last_level, segmenter.is_speaking)
-                    for chunk in chunks:
-                        self._on_chunk(chunk)
+                    pending.extend(piece)
+                    while len(pending) >= frame_bytes and not self._stop_event.is_set():
+                        frame = bytes(pending[:frame_bytes])
+                        del pending[:frame_bytes]
+                        chunks = segmenter.push_frame(frame)
+                        if self._on_level:
+                            self._on_level(segmenter.last_level, segmenter.is_speaking)
+                        for chunk in chunks:
+                            self._on_chunk(chunk)
 
             tail = segmenter.flush()
             if tail is not None:

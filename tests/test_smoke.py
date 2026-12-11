@@ -3,7 +3,7 @@ from traduccionviva.config import AppConfig
 
 
 def test_version_defined() -> None:
-    assert __version__ == "0.2.0"
+    assert __version__ == "0.2.1"
 
 
 def test_default_config_languages() -> None:

@@ -1,7 +1,12 @@
 import math
 import struct
+import sys
+import time
+import types
 
 from traduccionviva.audio import (
+    AudioChunk,
+    MicrophoneCapture,
     SpeechSegmenter,
     _parse_sounddevice_id,
     compute_rms,
@@ -127,3 +132,46 @@ def test_normalize_audio_gain_and_sensitivity_scale() -> None:
     assert _parse_sounddevice_id("sd:3") == 3
     assert _parse_sounddevice_id("7") == 7
     assert _parse_sounddevice_id("alsa_input.foo") is None
+
+
+def test_sounddevice_callback_emits_single_chunk_and_stops_cleanly(monkeypatch) -> None:
+    cfg = AppConfig(pre_speech_ms=200, min_speech_sec=0.4, silence_to_flush_sec=0.4)
+    # 0.2s silencio + 0.6s voz + 0.5s silencio -> debe emitir exactamente 1 chunk
+    stream_bytes = (
+        _make_frame(0.0) * 2
+        + _make_frame(0.25) * 6
+        + _make_frame(0.0) * 5
+    )
+
+    class _FakeRawInputStream:
+        def __init__(self, *, callback, blocksize, **kwargs) -> None:
+            assert blocksize == 0
+            self._callback = callback
+
+        def __enter__(self):
+            # Entrega trozos de tamaño irregular (como el buffer nativo de Windows)
+            step = 1024
+            for i in range(0, len(stream_bytes), step):
+                self._callback(stream_bytes[i : i + step], step // 2, None, None)
+            return self
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            return None
+
+    fake_sd = types.SimpleNamespace(RawInputStream=_FakeRawInputStream)
+    monkeypatch.setitem(sys.modules, "sounddevice", fake_sd)
+    monkeypatch.setattr("traduccionviva.audio._use_pipewire", lambda: False)
+
+    emitted: list[AudioChunk] = []
+    errors: list[str] = []
+    mic = MicrophoneCapture(config=cfg, on_chunk=emitted.append, on_error=errors.append)
+    mic.start()
+
+    deadline = time.monotonic() + 2.0
+    while not emitted and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+    mic.stop()
+    assert errors == []
+    assert len(emitted) == 1
+    assert 1.0 <= emitted[0].duration_sec <= 1.3

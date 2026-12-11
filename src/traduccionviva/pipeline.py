@@ -171,7 +171,7 @@ class LocalSpeechTranslator:
         src_batch = []
         target_prefixes = []
         for sentence in sentences:
-            enc = self._tokenizer.encode(sentence)
+            enc = self._tokenizer.encode(sentence, add_special_tokens=False)
             src_batch.append([self._cfg.nllb_source_lang] + enc.tokens + ["</s>"])
             target_prefixes.append([self._cfg.nllb_target_lang])
 
@@ -242,6 +242,9 @@ class LiveTranslationEngine:
         self._starting = False
         self._running = False
         self._shutdown_requested = False
+        self._session_id = 0
+        self._active_mic_id = 0
+        self._last_emitted: tuple[str, str, float] | None = None
         self._lock = threading.Lock()
 
     @property
@@ -253,11 +256,11 @@ class LiveTranslationEngine:
         return self._starting
 
     def set_input_device(self, node_name: str | None) -> None:
-        was_running = self._running
-        if was_running:
+        was_active = self._running or self._starting
+        if was_active:
             self.pause()
         self._cfg.input_device = node_name
-        if was_running:
+        if was_active:
             self.start()
 
     def set_sensitivity(self, sensitivity: int) -> None:
@@ -268,29 +271,45 @@ class LiveTranslationEngine:
         with self._lock:
             if self._running or self._starting:
                 return
+            self._session_id += 1
+            session_id = self._session_id
             self._shutdown_requested = False
             self._starting = True
 
         threading.Thread(
             target=self._start_async,
+            args=(session_id,),
             name="traduccionviva-loader",
             daemon=True,
         ).start()
 
-    def _start_async(self) -> None:
+    def _start_async(self, session_id: int) -> None:
         try:
             if not self._translator.is_loaded:
                 self._translator.load(on_status=self._emit_status)
-            if self._shutdown_requested:
-                return
+
+            old_mic: MicrophoneCapture | None = None
+            with self._lock:
+                # Si se pausó o se inició otra sesión mientras cargaban los modelos,
+                # aborta sin abrir un segundo micrófono en paralelo.
+                if session_id != self._session_id or self._shutdown_requested:
+                    return
+                old_mic = self._mic
+                self._mic = None
+
+            if old_mic is not None:
+                old_mic.stop()
 
             with self._lock:
+                if session_id != self._session_id or self._shutdown_requested:
+                    return
                 self._ensure_worker_locked()
+                self._active_mic_id = session_id
                 self._mic = MicrophoneCapture(
                     config=self._cfg,
-                    on_chunk=self._enqueue_chunk,
-                    on_level=self._on_level,
-                    on_error=self._handle_mic_error,
+                    on_chunk=lambda chunk, sid=session_id: self._enqueue_chunk(chunk, sid),
+                    on_level=lambda lvl, spk, sid=session_id: self._emit_level(lvl, spk, sid),
+                    on_error=lambda msg, sid=session_id: self._handle_mic_error(msg, sid),
                 )
                 self._mic.start()
                 self._running = True
@@ -299,20 +318,26 @@ class LiveTranslationEngine:
             self._emit_running(True)
             self._emit_status("Escuchando micrófono (inglés → español)...")
         except Exception as exc:
+            should_report = False
             with self._lock:
-                self._starting = False
-                self._running = False
-            self._emit_running(False)
-            self._emit_error(f"Error al iniciar el motor local: {exc}")
+                if session_id == self._session_id:
+                    self._starting = False
+                    self._running = False
+                    should_report = True
+            if should_report:
+                self._emit_running(False)
+                self._emit_error(f"Error al iniciar el motor local: {exc}")
 
     def pause(self) -> None:
         with self._lock:
+            self._session_id += 1
             self._shutdown_requested = True
             self._starting = False
             was_running = self._running
             self._running = False
             mic = self._mic
             self._mic = None
+            self._last_emitted = None
 
         if mic is not None:
             mic.stop()
@@ -342,7 +367,9 @@ class LiveTranslationEngine:
             )
             self._worker.start()
 
-    def _enqueue_chunk(self, chunk: AudioChunk) -> None:
+    def _enqueue_chunk(self, chunk: AudioChunk, session_id: int | None = None) -> None:
+        if session_id is not None and session_id != self._active_mic_id:
+            return
         try:
             self._queue.put_nowait(chunk)
         except queue.Full:
@@ -363,6 +390,21 @@ class LiveTranslationEngine:
             except queue.Empty:
                 break
 
+    @staticmethod
+    def _normalize_dedup_key(text: str) -> str:
+        return " ".join(text.lower().split()).strip(" .!?,;:-…\"'¡¿")
+
+    def _is_recent_duplicate(self, segment: TranslatedSegment, created_at: float) -> bool:
+        en_key = self._normalize_dedup_key(segment.original_en)
+        es_key = self._normalize_dedup_key(segment.translated_es)
+        now_ts = created_at if created_at > 0 else time.monotonic()
+        prev = self._last_emitted
+        self._last_emitted = (en_key, es_key, now_ts)
+        if prev is None:
+            return False
+        prev_en, prev_es, prev_ts = prev
+        return en_key == prev_en and es_key == prev_es and 0.0 <= (now_ts - prev_ts) < 2.5
+
     def _worker_loop(self) -> None:
         while True:
             chunk = self._queue.get()
@@ -372,19 +414,27 @@ class LiveTranslationEngine:
                 if self._running:
                     self._emit_status("Traduciendo...")
                 segment = self._translator.process_chunk(chunk)
-                if segment is not None:
+                if segment is not None and not self._is_recent_duplicate(segment, chunk.created_at):
                     self._on_segment(segment)
                 if self._running:
                     self._emit_status("Escuchando micrófono (inglés → español)...")
             except Exception as exc:
                 self._emit_error(f"Error durante la traducción: {exc}")
 
-    def _handle_mic_error(self, message: str) -> None:
+    def _handle_mic_error(self, message: str, session_id: int | None = None) -> None:
         with self._lock:
+            if session_id is not None and session_id != self._active_mic_id:
+                return
             self._running = False
             self._starting = False
         self._emit_running(False)
         self._emit_error(message)
+
+    def _emit_level(self, level: float, is_speaking: bool, session_id: int | None = None) -> None:
+        if session_id is not None and session_id != self._active_mic_id:
+            return
+        if self._on_level:
+            self._on_level(level, is_speaking)
 
     def _emit_status(self, text: str) -> None:
         if self._on_status:
