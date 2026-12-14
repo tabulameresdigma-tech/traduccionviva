@@ -56,6 +56,24 @@ class _FakeEngine:
     def set_sensitivity(self, sensitivity: int) -> None:
         self.config.sensitivity = sensitivity
 
+    def set_whisper_model(self, model_id: str) -> None:
+        self.config.whisper_model = model_id
+
+    def set_glossary_settings(
+        self,
+        glossary_text: str,
+        correction_rules_text: str,
+        phonetic_enabled: bool,
+        use_rolling_context: bool,
+    ) -> None:
+        self.config.glossary_text = glossary_text
+        self.config.correction_rules_text = correction_rules_text
+        self.config.phonetic_correction_enabled = phonetic_enabled
+        self.config.use_rolling_context = use_rolling_context
+
+    def reset_context(self) -> None:
+        pass
+
     def shutdown(self) -> None:
         self.pause()
         self.shutdown_called = True
@@ -86,6 +104,7 @@ def test_format_and_render_segments() -> None:
             original_en="Hello <world>",
             translated_es="Hola <mundo>",
             timestamp="09:30:00",
+            corrections=("vebhook → webhook",),
         )
     ]
     plain = format_transcript_plain(segs, include_original=True)
@@ -95,6 +114,7 @@ def test_format_and_render_segments() -> None:
     rendered = render_segments_html(segs, ThemePalette(), font_size=18, show_original=True)
     assert "Hola &lt;mundo&gt;" in rendered
     assert "Hello &lt;world&gt;" in rendered
+    assert "corregido: vebhook → webhook" in rendered
 
 
 def test_main_window_lifecycle_offscreen() -> None:
@@ -138,6 +158,24 @@ def test_main_window_lifecycle_offscreen() -> None:
     app.processEvents()
     assert eng.config.sensitivity == 9
     assert win.sensitivity_value.text() == "9/10"
+
+    # Selector de modelo Whisper y panel de glosario/acentos
+    win.model_combo.setCurrentIndex(0)
+    app.processEvents()
+    assert eng.config.whisper_model == win.model_combo.itemData(0)
+
+    assert win.glossary_panel.isHidden()
+    win.glossary_toggle_btn.setChecked(True)
+    app.processEvents()
+    assert not win.glossary_panel.isHidden()
+
+    win.glossary_edit.setPlainText("Kubernetes, Jira, webhook")
+    win.rules_edit.setPlainText("jayra -> Jira")
+    win.apply_glossary_btn.click()
+    app.processEvents()
+    assert eng.config.glossary_text == "Kubernetes, Jira, webhook"
+    assert eng.config.correction_rules_text == "jayra -> Jira"
+    assert "3 término(s)" in win.status_label.text()
 
     # Al acumularse muchos mensajes, el scroll siempre se mantiene abajo en los más recientes
     win.show()

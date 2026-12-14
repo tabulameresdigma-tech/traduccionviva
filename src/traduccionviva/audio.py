@@ -18,13 +18,29 @@ import numpy as np
 
 from traduccionviva.config import AppConfig
 
+PIPEWIRE_SINK_PREFIX = "pw-sink:"
+PIPEWIRE_DEFAULT_SINK_TOKEN = "pw-sink:__default__"
+
+_LOOPBACK_NAME_HINTS = (
+    "stereo mix",
+    "mezcla estéreo",
+    "mezcla estereo",
+    "loopback",
+    "monitor",
+    "what u hear",
+    "cable output",
+    "vb-audio",
+    "blackhole",
+)
+
 
 @dataclass(slots=True)
 class AudioDevice:
-    """Dispositivo de entrada de audio reportado por PipeWire."""
+    """Dispositivo de entrada de audio (micrófono o loopback del sistema)."""
 
     node_name: str
     description: str
+    is_loopback: bool = False
 
 
 @dataclass(slots=True)
@@ -87,7 +103,7 @@ def _use_pipewire() -> bool:
 
 
 def _list_pipewire_devices() -> list[AudioDevice]:
-    """Lista los micrófonos disponibles en PipeWire usando pw-dump."""
+    """Lista salidas del sistema (loopback/monitor) y micrófonos en PipeWire usando pw-dump."""
     if not shutil.which("pw-dump"):
         return []
     try:
@@ -104,32 +120,70 @@ def _list_pipewire_devices() -> list[AudioDevice]:
     except Exception:
         return []
 
-    devices: list[AudioDevice] = []
-    seen: set[str] = set()
+    sinks: list[AudioDevice] = []
+    sources: list[AudioDevice] = []
+    seen_sinks: set[str] = set()
+    seen_sources: set[str] = set()
+
     for obj in nodes:
         if obj.get("type") != "PipeWire:Interface:Node":
             continue
         props = (obj.get("info") or {}).get("props") or {}
-        if props.get("media.class") != "Audio/Source":
+        media_class = props.get("media.class")
+        if media_class not in ("Audio/Source", "Audio/Sink"):
             continue
         node_name = str(props.get("node.name") or "").strip()
-        if not node_name or node_name in seen:
+        if not node_name:
             continue
-        seen.add(node_name)
         desc = str(
             props.get("node.description")
             or props.get("node.nick")
             or props.get("device.description")
             or node_name
         ).strip()
-        devices.append(AudioDevice(node_name=node_name, description=desc))
 
-    devices.sort(key=lambda d: d.description.lower())
+        if media_class == "Audio/Sink":
+            if node_name in seen_sinks:
+                continue
+            seen_sinks.add(node_name)
+            sinks.append(
+                AudioDevice(
+                    node_name=f"{PIPEWIRE_SINK_PREFIX}{node_name}",
+                    description=f"🔊 Audio del sistema: {desc}",
+                    is_loopback=True,
+                )
+            )
+        else:
+            if node_name in seen_sources:
+                continue
+            seen_sources.add(node_name)
+            sources.append(
+                AudioDevice(
+                    node_name=node_name,
+                    description=f"🎤 {desc}",
+                    is_loopback=False,
+                )
+            )
+
+    sinks.sort(key=lambda d: d.description.lower())
+    sources.sort(key=lambda d: d.description.lower())
+
+    devices: list[AudioDevice] = []
+    if sinks:
+        devices.append(
+            AudioDevice(
+                node_name=PIPEWIRE_DEFAULT_SINK_TOKEN,
+                description="🔊 Audio del sistema (salida predeterminada — ideal juntas)",
+                is_loopback=True,
+            )
+        )
+        devices.extend(sinks)
+    devices.extend(sources)
     return devices
 
 
 def _list_sounddevice_devices() -> list[AudioDevice]:
-    """Lista micrófonos multiplataforma (Windows/macOS/Linux) vía PortAudio/sounddevice."""
+    """Lista entradas multiplataforma (Windows/macOS/Linux) vía PortAudio/sounddevice."""
     try:
         import sounddevice as sd
 
@@ -138,7 +192,8 @@ def _list_sounddevice_devices() -> list[AudioDevice]:
     except Exception:
         return []
 
-    devices: list[AudioDevice] = []
+    loopbacks: list[AudioDevice] = []
+    mics: list[AudioDevice] = []
     seen_names: set[str] = set()
     for idx, info in enumerate(all_devs):
         if int(info.get("max_input_channels") or 0) <= 0:
@@ -150,9 +205,55 @@ def _list_sounddevice_devices() -> list[AudioDevice]:
         if name in seen_names:
             continue
         seen_names.add(name)
-        devices.append(AudioDevice(node_name=f"sd:{idx}", description=name))
+        lowered = name.lower()
+        is_loop = any(hint in lowered for hint in _LOOPBACK_NAME_HINTS)
+        if is_loop:
+            loopbacks.append(
+                AudioDevice(
+                    node_name=f"sd:{idx}",
+                    description=f"🔊 Audio del sistema: {name}",
+                    is_loopback=True,
+                )
+            )
+        else:
+            mics.append(
+                AudioDevice(
+                    node_name=f"sd:{idx}",
+                    description=f"🎤 {name}",
+                    is_loopback=False,
+                )
+            )
 
-    return devices
+    return loopbacks + mics
+
+
+def build_pipewire_record_cmd(config: AppConfig) -> list[str]:
+    """Construye el comando `pw-record` soportando micrófonos y monitores de salida (loopback)."""
+    cmd = ["pw-record"]
+    target = config.input_device
+    if target == PIPEWIRE_DEFAULT_SINK_TOKEN:
+        cmd.extend(["-P", "{ stream.capture.sink=true }"])
+    elif target and target.startswith(PIPEWIRE_SINK_PREFIX):
+        sink_node = target[len(PIPEWIRE_SINK_PREFIX) :]
+        cmd.extend(["-P", "{ stream.capture.sink=true }"])
+        if sink_node:
+            cmd.extend(["--target", sink_node])
+    elif target:
+        cmd.extend(["--target", target])
+
+    cmd.extend(
+        [
+            "--raw",
+            "--format",
+            "s16",
+            "--rate",
+            str(config.sample_rate),
+            "--channels",
+            str(config.channels),
+            "-",
+        ]
+    )
+    return cmd
 
 
 def list_input_devices() -> list[AudioDevice]:
@@ -388,19 +489,7 @@ class MicrophoneCapture:
                 self._thread.start()
 
     def _start_pipewire_locked(self) -> None:
-        cmd = [
-            "pw-record",
-            "--raw",
-            "--format",
-            "s16",
-            "--rate",
-            str(self._cfg.sample_rate),
-            "--channels",
-            str(self._cfg.channels),
-        ]
-        if self._cfg.input_device:
-            cmd.extend(["--target", self._cfg.input_device])
-        cmd.append("-")
+        cmd = build_pipewire_record_cmd(self._cfg)
 
         try:
             self._proc = subprocess.Popen(

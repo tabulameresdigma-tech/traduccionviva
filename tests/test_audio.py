@@ -5,10 +5,12 @@ import time
 import types
 
 from traduccionviva.audio import (
+    PIPEWIRE_DEFAULT_SINK_TOKEN,
     AudioChunk,
     MicrophoneCapture,
     SpeechSegmenter,
     _parse_sounddevice_id,
+    build_pipewire_record_cmd,
     compute_rms,
     normalize_audio_gain,
     pcm16_to_float32,
@@ -175,3 +177,24 @@ def test_sounddevice_callback_emits_single_chunk_and_stops_cleanly(monkeypatch) 
     assert errors == []
     assert len(emitted) == 1
     assert 1.0 <= emitted[0].duration_sec <= 1.3
+
+
+def test_build_pipewire_record_cmd_supports_system_loopback_and_mics() -> None:
+    cmd_default_sink = build_pipewire_record_cmd(
+        AppConfig(input_device=PIPEWIRE_DEFAULT_SINK_TOKEN)
+    )
+    assert "-P" in cmd_default_sink
+    assert "{ stream.capture.sink=true }" in cmd_default_sink
+    assert "--target" not in cmd_default_sink
+
+    cmd_named_sink = build_pipewire_record_cmd(
+        AppConfig(input_device="pw-sink:alsa_output.pci-0000.analog-stereo")
+    )
+    assert "{ stream.capture.sink=true }" in cmd_named_sink
+    assert "--target" in cmd_named_sink
+    assert "alsa_output.pci-0000.analog-stereo" in cmd_named_sink
+
+    cmd_mic = build_pipewire_record_cmd(AppConfig(input_device="alsa_input.usb-mic"))
+    assert "-P" not in cmd_mic
+    assert "--target" in cmd_mic
+    assert "alsa_input.usb-mic" in cmd_mic

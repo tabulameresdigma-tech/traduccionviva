@@ -5,6 +5,7 @@ from traduccionviva.audio import AudioChunk
 from traduccionviva.config import AppConfig
 from traduccionviva.pipeline import (
     LiveTranslationEngine,
+    LocalSpeechTranslator,
     TranslatedSegment,
     clean_whisper_text,
     split_sentences,
@@ -123,3 +124,53 @@ def test_engine_deduplicates_immediate_identical_segments() -> None:
     assert engine._is_recent_duplicate(seg2, created_at=100.4)
     # Si el hablante repite la frase varios segundos después -> sí se permite.
     assert not engine._is_recent_duplicate(seg1, created_at=105.0)
+
+
+def test_local_translator_uses_beam_context_hotwords_and_phonetic_correction() -> None:
+    import types
+
+    calls: list[dict[str, object]] = []
+
+    class _FakeWhisper:
+        def transcribe(self, audio, **kwargs):
+            calls.append(kwargs)
+            seg = types.SimpleNamespace(
+                text="Please verify the vebhook cash.",
+                words=[
+                    types.SimpleNamespace(word=" Please", probability=0.95),
+                    types.SimpleNamespace(word=" verify", probability=0.90),
+                    types.SimpleNamespace(word=" the", probability=0.99),
+                    types.SimpleNamespace(word=" vebhook", probability=0.45),
+                    types.SimpleNamespace(word=" cash.", probability=0.50),
+                ],
+            )
+            return [seg], None
+
+    cfg = AppConfig(
+        whisper_beam_size=4,
+        glossary_text="webhook, cache, Kubernetes",
+        phonetic_correction_enabled=True,
+        use_rolling_context=True,
+    )
+    translator = LocalSpeechTranslator(cfg)
+    translator._whisper = _FakeWhisper()
+
+    # 0.5 s de PCM16 no silencioso
+    pcm = (b"\x00\x10" * 4000)
+    chunk = AudioChunk(pcm_bytes=pcm, sample_rate=16_000)
+
+    text1, notes1 = translator.transcribe_english_with_details(chunk)
+    assert text1 == "Please verify the webhook cache."
+    assert len(notes1) == 2
+    assert calls[0]["beam_size"] == 4
+    assert calls[0]["word_timestamps"] is True
+    assert "webhook" in str(calls[0]["hotwords"])
+    assert "webhook" in str(calls[0]["initial_prompt"])
+
+    # La segunda transcripción debe recibir la frase previa en el initial_prompt rodante
+    translator.transcribe_english_with_details(chunk)
+    assert "Please verify the webhook cache." in str(calls[1]["initial_prompt"])
+
+    translator.reset_context()
+    translator.transcribe_english_with_details(chunk)
+    assert "Please verify the webhook cache." not in str(calls[2]["initial_prompt"])

@@ -16,10 +16,12 @@ from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QFileDialog,
+    QFrame,
     QHBoxLayout,
     QLabel,
     QMainWindow,
     QMessageBox,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSlider,
@@ -29,7 +31,8 @@ from PySide6.QtWidgets import (
 )
 
 from traduccionviva.audio import list_input_devices
-from traduccionviva.config import AppConfig
+from traduccionviva.config import WHISPER_MODEL_PRESETS, AppConfig
+from traduccionviva.glossary import parse_correction_rules, parse_glossary_terms
 from traduccionviva.pipeline import LiveTranslationEngine, TranslatedSegment
 
 _OMARCHY_COLORS_PATH = (
@@ -148,18 +151,25 @@ def render_segments_html(
         ts_safe = html.escape(seg.timestamp)
 
         orig_html = ""
+        corr_html = ""
+        if seg.corrections:
+            corr_text = html.escape(", ".join(seg.corrections))
+            corr_html = (
+                f" <span style='color:{palette.accent}; font-size:{meta_size}px;'>"
+                f"[corregido: {corr_text}]</span>"
+            )
         if show_original and en_safe:
             meta = f"{ts_safe} · " if ts_safe else ""
             orig_html = (
                 f"<div style='color:{palette.muted}; font-size:{orig_size}px; "
                 f"margin-top:3px;'>"
-                f"<span style='font-size:{meta_size}px;'>{meta}</span>{en_safe}"
+                f"<span style='font-size:{meta_size}px;'>{meta}</span>{en_safe}{corr_html}"
                 "</div>"
             )
         elif ts_safe:
             orig_html = (
                 f"<div style='color:{palette.muted}; font-size:{meta_size}px; "
-                f"margin-top:2px;'>{ts_safe}</div>"
+                f"margin-top:2px;'>{ts_safe}{corr_html}</div>"
             )
 
         is_latest = idx == last_idx
@@ -198,9 +208,11 @@ class MainWindow(QMainWindow):
         config: AppConfig,
         engine_factory=None,
         palette: ThemePalette | None = None,
+        persist_settings: bool = False,
     ) -> None:
         super().__init__()
         self._cfg = config
+        self._persist_settings = persist_settings
         self._palette = palette or load_omarchy_palette()
         self._segments: list[TranslatedSegment] = []
         self._pin_to_bottom: bool = True
@@ -254,17 +266,20 @@ class MainWindow(QMainWindow):
         self.toggle_btn.clicked.connect(self._toggle_listening)
         top_bar.addWidget(self.toggle_btn)
 
-        mic_label = QLabel("Micrófono:")
+        mic_label = QLabel("Audio:")
         mic_label.setObjectName("mutedLabel")
         top_bar.addWidget(mic_label)
 
         self.device_combo = QComboBox()
         self.device_combo.setMinimumWidth(220)
+        self.device_combo.setToolTip(
+            "Elige '🔊 Audio del sistema' para capturar la junta directo sin eco, o un micrófono"
+        )
         self.device_combo.currentIndexChanged.connect(self._on_device_selected)
         top_bar.addWidget(self.device_combo, stretch=1)
 
         self.refresh_mic_btn = QPushButton("↻")
-        self.refresh_mic_btn.setToolTip("Actualizar lista de micrófonos")
+        self.refresh_mic_btn.setToolTip("Actualizar lista de dispositivos de audio")
         self.refresh_mic_btn.setFixedWidth(34)
         self.refresh_mic_btn.clicked.connect(self._populate_devices)
         top_bar.addWidget(self.refresh_mic_btn)
@@ -274,7 +289,7 @@ class MainWindow(QMainWindow):
         self.level_bar.setValue(0)
         self.level_bar.setTextVisible(False)
         self.level_bar.setFixedSize(110, 12)
-        self.level_bar.setToolTip("Nivel del micrófono")
+        self.level_bar.setToolTip("Nivel de entrada de audio")
         top_bar.addWidget(self.level_bar)
 
         self.voice_indicator = QLabel("○ Silencio")
@@ -284,7 +299,7 @@ class MainWindow(QMainWindow):
 
         root.addLayout(top_bar)
 
-        # Barra de sensibilidad del micrófono en vivo
+        # Barra de sensibilidad, modelo Whisper y botón de glosario/acentos
         sens_bar = QHBoxLayout()
         sens_bar.setSpacing(8)
 
@@ -295,7 +310,7 @@ class MainWindow(QMainWindow):
         self.sensitivity_slider = QSlider(Qt.Orientation.Horizontal)
         self.sensitivity_slider.setRange(1, 10)
         self.sensitivity_slider.setValue(self._cfg.sensitivity)
-        self.sensitivity_slider.setFixedWidth(160)
+        self.sensitivity_slider.setFixedWidth(120)
         self.sensitivity_slider.setToolTip(
             "Sube la sensibilidad si la plática se escucha baja o lejos del micrófono"
         )
@@ -307,11 +322,99 @@ class MainWindow(QMainWindow):
         self.sensitivity_value.setFixedWidth(36)
         sens_bar.addWidget(self.sensitivity_value)
 
-        sens_hint = QLabel("Si no marca ● Voz verde al hablar, sube la sensibilidad")
-        sens_hint.setObjectName("mutedLabel")
-        sens_bar.addWidget(sens_hint, stretch=1)
+        model_title = QLabel("Modelo voz:")
+        model_title.setObjectName("mutedLabel")
+        sens_bar.addWidget(model_title)
+
+        self.model_combo = QComboBox()
+        self.model_combo.setMinimumWidth(210)
+        self.model_combo.setToolTip(
+            "distil-large-v3.5 y large-v3-turbo entienden mucho mejor acentos no nativos"
+        )
+        self._populate_models()
+        self.model_combo.currentIndexChanged.connect(self._on_model_selected)
+        sens_bar.addWidget(self.model_combo, stretch=1)
+
+        self.glossary_toggle_btn = QPushButton("⚙ Glosario y acentos")
+        self.glossary_toggle_btn.setCheckable(True)
+        self.glossary_toggle_btn.setToolTip(
+            "Configura vocabulario técnico, nombres propios y reglas de corrección fonética"
+        )
+        self.glossary_toggle_btn.toggled.connect(self._on_toggle_glossary_panel)
+        sens_bar.addWidget(self.glossary_toggle_btn)
 
         root.addLayout(sens_bar)
+
+        # Panel plegable de glosario, reglas de corrección y comparador fonético
+        self.glossary_panel = QFrame()
+        self.glossary_panel.setObjectName("glossaryPanel")
+        self.glossary_panel.setVisible(False)
+        gp_layout = QVBoxLayout(self.glossary_panel)
+        gp_layout.setContentsMargins(10, 10, 10, 10)
+        gp_layout.setSpacing(8)
+
+        editors_row = QHBoxLayout()
+        editors_row.setSpacing(10)
+
+        vocab_col = QVBoxLayout()
+        vocab_col.setSpacing(4)
+        vocab_label = QLabel("Vocabulario / nombres de la junta (separados por comas o líneas):")
+        vocab_label.setObjectName("mutedLabel")
+        vocab_col.addWidget(vocab_label)
+
+        self.glossary_edit = QPlainTextEdit()
+        self.glossary_edit.setMaximumHeight(74)
+        self.glossary_edit.setPlaceholderText(
+            "Ej: Kubernetes, Jira, deployment, sprint, cache, webhook, backend, Rajesh, Priya"
+        )
+        self.glossary_edit.setPlainText(self._cfg.glossary_text)
+        vocab_col.addWidget(self.glossary_edit)
+        editors_row.addLayout(vocab_col, stretch=1)
+
+        rules_col = QVBoxLayout()
+        rules_col.setSpacing(4)
+        rules_label = QLabel("Correcciones directas (una por línea: mal -> bien):")
+        rules_label.setObjectName("mutedLabel")
+        rules_col.addWidget(rules_label)
+
+        self.rules_edit = QPlainTextEdit()
+        self.rules_edit.setMaximumHeight(74)
+        self.rules_edit.setPlaceholderText(
+            "Ej:\ncube control -> kubectl\nthe ploy -> deploy\njayra -> Jira"
+        )
+        self.rules_edit.setPlainText(self._cfg.correction_rules_text)
+        rules_col.addWidget(self.rules_edit)
+        editors_row.addLayout(rules_col, stretch=1)
+
+        gp_layout.addLayout(editors_row)
+
+        gp_actions = QHBoxLayout()
+        gp_actions.setSpacing(12)
+
+        self.phonetic_checkbox = QCheckBox("Comparador fonético con glosario")
+        self.phonetic_checkbox.setChecked(self._cfg.phonetic_correction_enabled)
+        self.phonetic_checkbox.setToolTip(
+            "Cuando Whisper duda de una palabra, busca la más parecida fonéticamente en tu glosario"
+        )
+        self.phonetic_checkbox.toggled.connect(self._apply_glossary_settings)
+        gp_actions.addWidget(self.phonetic_checkbox)
+
+        self.context_checkbox = QCheckBox("Usar contexto de frases anteriores")
+        self.context_checkbox.setChecked(self._cfg.use_rolling_context)
+        self.context_checkbox.setToolTip(
+            "Pasa las últimas frases a Whisper para mantener coherencia en la conversación"
+        )
+        self.context_checkbox.toggled.connect(self._apply_glossary_settings)
+        gp_actions.addWidget(self.context_checkbox)
+
+        gp_actions.addStretch(1)
+
+        self.apply_glossary_btn = QPushButton("Aplicar y guardar")
+        self.apply_glossary_btn.clicked.connect(self._apply_glossary_settings)
+        gp_actions.addWidget(self.apply_glossary_btn)
+
+        gp_layout.addLayout(gp_actions)
+        root.addWidget(self.glossary_panel)
 
         # Área principal de traducción en vivo
         self.transcript_view = QTextBrowser()
@@ -418,6 +521,19 @@ class MainWindow(QMainWindow):
                 spacing: 6px;
                 color: {p.foreground};
             }}
+            QFrame#glossaryPanel {{
+                background-color: {p.surface};
+                border: 1px solid {p.border};
+                border-radius: 8px;
+            }}
+            QPlainTextEdit {{
+                background-color: {p.background};
+                color: {p.foreground};
+                border: 1px solid {p.border};
+                border-radius: 6px;
+                padding: 6px;
+                font-size: 12px;
+            }}
             """
         )
 
@@ -427,11 +543,29 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+S"), self, activated=self._save_transcript)
         QShortcut(QKeySequence("Ctrl+Q"), self, activated=self.close)
 
+    def _populate_models(self) -> None:
+        self.model_combo.blockSignals(True)
+        self.model_combo.clear()
+        selected_idx = 0
+        known_ids: set[str] = set()
+        for idx, (model_id, label, _size) in enumerate(WHISPER_MODEL_PRESETS):
+            self.model_combo.addItem(label, model_id)
+            known_ids.add(model_id)
+            if model_id == self._cfg.whisper_model:
+                selected_idx = idx
+        if self._cfg.whisper_model and self._cfg.whisper_model not in known_ids:
+            self.model_combo.addItem(
+                f"Personalizado · {self._cfg.whisper_model}", self._cfg.whisper_model
+            )
+            selected_idx = self.model_combo.count() - 1
+        self.model_combo.setCurrentIndex(selected_idx)
+        self.model_combo.blockSignals(False)
+
     def _populate_devices(self) -> None:
         current_target = self._cfg.input_device
         self.device_combo.blockSignals(True)
         self.device_combo.clear()
-        self.device_combo.addItem("Micrófono predeterminado del sistema", None)
+        self.device_combo.addItem("🎤 Micrófono predeterminado del sistema", None)
         selected_idx = 0
         for idx, dev in enumerate(list_input_devices(), start=1):
             self.device_combo.addItem(dev.description, dev.node_name)
@@ -440,13 +574,56 @@ class MainWindow(QMainWindow):
         self.device_combo.setCurrentIndex(selected_idx)
         self.device_combo.blockSignals(False)
 
+    def _persist_if_enabled(self) -> None:
+        if self._persist_settings:
+            self._cfg.save_user_settings()
+
     def _on_device_selected(self, index: int) -> None:
         node_name = self.device_combo.itemData(index)
         self._engine.set_input_device(node_name)
+        self._persist_if_enabled()
+
+    def _on_model_selected(self, index: int) -> None:
+        model_id = self.model_combo.itemData(index)
+        if isinstance(model_id, str) and model_id:
+            if hasattr(self._engine, "set_whisper_model"):
+                self._engine.set_whisper_model(model_id)
+            else:
+                self._cfg.whisper_model = model_id
+            self._persist_if_enabled()
+            self.status_label.setText(f"Modelo seleccionado: {model_id}")
+
+    def _on_toggle_glossary_panel(self, checked: bool) -> None:
+        self.glossary_panel.setVisible(checked)
+
+    def _apply_glossary_settings(self) -> None:
+        glossary_text = self.glossary_edit.toPlainText().strip()
+        rules_text = self.rules_edit.toPlainText().strip()
+        phonetic_on = self.phonetic_checkbox.isChecked()
+        context_on = self.context_checkbox.isChecked()
+        if hasattr(self._engine, "set_glossary_settings"):
+            self._engine.set_glossary_settings(
+                glossary_text=glossary_text,
+                correction_rules_text=rules_text,
+                phonetic_enabled=phonetic_on,
+                use_rolling_context=context_on,
+            )
+        else:
+            self._cfg.glossary_text = glossary_text
+            self._cfg.correction_rules_text = rules_text
+            self._cfg.phonetic_correction_enabled = phonetic_on
+            self._cfg.use_rolling_context = context_on
+        self._persist_if_enabled()
+        n_terms = len(parse_glossary_terms(glossary_text))
+        n_rules = len(parse_correction_rules(rules_text))
+        self.status_label.setText(
+            f"Glosario activo: {n_terms} término(s), {n_rules} regla(s) directa(s)"
+        )
 
     def _on_sensitivity_changed(self, value: int) -> None:
         self.sensitivity_value.setText(f"{value}/10")
         self._engine.set_sensitivity(value)
+        self._persist_if_enabled()
 
     def _toggle_listening(self) -> None:
         if self._engine.is_running or self._engine.is_starting:
@@ -502,14 +679,18 @@ class MainWindow(QMainWindow):
 
     def _on_toggle_original(self, checked: bool) -> None:
         self._cfg.show_original_text = checked
+        self._persist_if_enabled()
         self._render_view(force_scroll=True)
 
     def _adjust_font(self, delta: int) -> None:
         self._cfg.font_size = max(12, min(36, self._cfg.font_size + delta))
+        self._persist_if_enabled()
         self._render_view(force_scroll=True)
 
     def _clear_transcript(self) -> None:
         self._segments.clear()
+        if hasattr(self._engine, "reset_context"):
+            self._engine.reset_context()
         self._render_view(force_scroll=True)
 
     def _save_transcript(self) -> None:
@@ -566,6 +747,7 @@ class MainWindow(QMainWindow):
             sb.setValue(min(prev_pos, sb.maximum()))
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._apply_glossary_settings()
         self._engine.shutdown()
         super().closeEvent(event)
 
@@ -578,7 +760,8 @@ def launch_ui(config: AppConfig | None = None) -> int:
         app.setApplicationName("TraduccionViva")
         app.setDesktopFileName("traduccionviva")
 
-    window = MainWindow(config or AppConfig())
+    effective_cfg = config if config is not None else AppConfig.load_with_user_settings()
+    window = MainWindow(effective_cfg, persist_settings=(config is None))
     window.show()
     if owns_app:
         return app.exec()

@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import sys
 
-from traduccionviva.config import AppConfig
 from traduccionviva.ui import launch_ui
 
 
@@ -20,7 +19,7 @@ def _ensure_windowed_stdio() -> None:
 
 def main() -> int:
     _ensure_windowed_stdio()
-    return launch_ui(AppConfig())
+    return launch_ui()
 
 
 if __name__ == "__main__":
